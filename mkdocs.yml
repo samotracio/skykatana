@@ -9,6 +9,7 @@ nav:
   - Healsparse map basics: hspbasic.md
   - HATS & LSDB basics: hatsbasic.md
   - Creating footmasks: creating_footmaps.md
+  - Arbitrary contour masks: contour_masks.md
   - IO format: io.md
   - API: api.md
 
