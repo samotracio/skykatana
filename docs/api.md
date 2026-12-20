@@ -19,6 +19,7 @@ icon: simple/autoprefixer
         - build_zone_mask
         - build_ellip_mask
         - build_poly_mask
+        - build_contour_mask
         - build_prop_mask
         - build_patch_mask
         - build_milkyway_mask
@@ -59,6 +60,7 @@ icon: simple/autoprefixer
         - pixelate_boxes
         - pixelate_zones
         - pixelate_polys
+        - pixelate_contours
         - filter_and_pixelate_patches
         
 ## <span class='mgroup'>:material-label-multiple-outline: Auxiliary</span>

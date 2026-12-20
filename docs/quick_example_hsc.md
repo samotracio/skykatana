@@ -340,6 +340,7 @@ mkp.build_box_mask(data=BOX_STARS_REGIONS, fmt='parquet');                    # 
 mkp.build_ellip_mask(data=ELLIP_REGIONS, fmt='ascii');                        # from elliptical regions
 mkp.build_poly_mask(data=USER_POLY_REGIONS, fmt='ascii');                     # from quadrangular sky polygons
 mkp.build_zone_mask(data=USER_ZONE_REGIONS, fmt='ascii');                     # from zones delimited by ra-dec boundaries
+mkp.build_contour_mask(data=contours);                                        # from arbitrary closed contours
 mkp.build_patch_mask(patchfile=PATCH_FILE, qafile=QA_FILE, filt=filt);        # from a sets of patches with custom filtering
 ```
 
@@ -362,6 +363,17 @@ mkp.stage_meta('footmask')
 ```
 In the simple example above, the command is equivalent to `:::py3 mkp._params['footmask']`. Access all dictionaries with `:::py3 mkp._params`.
 
+### 9.1 Masks from contours
+The `build_contour_mask()` method allows pixelization of arbitrary closed contours, including convex and concave shapes. The input is a list of NumPy arrays of shape `(N, 2)`, containing the ordered RA and Dec coordinates of each contour in degrees.
+
+This method is particularly useful for masking irregular features such as diffuse scattered light, optical reflections and extended sources whose shapes cannot be adequately described by simple geometric primitives.
+
+```python
+mkp.build_contour_mask(data=contours, order_sparse=14,
+                       bit_packed=True)
+```
+
+Overlapping contours are combined by union. The resulting stage (`contourmask` by default) can be manipulated, visualized and combined with other stages in the usual way.
 
 ## 10. Creating masks from property maps
 While patches are geometric constructions specific to HSC, in general you can might also need to restrict to arbitrary areas meeting certain conditions. Surveys like Rubin produce **healsparse propery maps**, which track spatial information about the survey (e.g. observing conditions, depth, exposure time) in a dual healpix map constructed at coarse and sparse orders.

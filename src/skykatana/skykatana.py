@@ -764,6 +764,7 @@ class SkyMaskPipe:
         self.boxmask         = None
         self.ellipmask       = None
         self.polymask        = None
+        self.contourmask     = None
         self.zonemask        = None
         self.mwmask          = None
         self.mask            = None
@@ -806,7 +807,7 @@ class SkyMaskPipe:
         preferred = (
             "footmask", "patchmask", "propmask", "starmask",
             "circmask", "boxmask", "ellipmask", "polymask",
-            "zonemask","mwmask", "mask",
+            "contourmask", "zonemask","mwmask", "mask",
         )
         rank = {n: i for i, n in enumerate(preferred)}
         found.sort(key=lambda kv: (rank.get(kv[0], 999), kv[0]))
@@ -1473,7 +1474,16 @@ class SkyMaskPipe:
         table[coldec2]=table[coldec2].astype(np.float64)
 
         # Create list of skycoords for each zone
-        zns = [ SkyCoord([[p[colra1], p[coldec1]], [p[colra2], p[coldec2]]], unit='deg') for p in table]
+        #zns = [ SkyCoord([[p[colra1], p[coldec1]], [p[colra2], p[coldec2]]], unit='deg') for p in table]
+        zns = [
+            SkyCoord([[ra1, dec1], [ra2, dec2]], unit='deg')
+            for ra1, dec1, ra2, dec2 in zip(
+                table[colra1],
+                table[coldec1],
+                table[colra2],
+                table[coldec2]
+            )
+        ]
         # Generate moc from the zones defined by lower-left and top-right coordinates
         mocs = []
         for z in zns:
@@ -1544,6 +1554,90 @@ class SkyMaskPipe:
         return hp_index
 
 
+
+
+    @staticmethod
+    def pixelate_contours(data: list[NDArray], stage: HealSparseMap,
+                          order: int = 14, n_threads: int = 4,
+                          chunk_size: int = 1000) -> None:
+        """Pixelize closed sky contours and update a boolean stage in place.
+
+        Parameters
+        ----------
+        data : list of numpy.ndarray
+            Ordered boundary vertices, one (N, 2) array per contour. Columns
+            are ICRS RA and Dec in degrees. Simple convex or concave polygons
+            are supported; the final vertex is implicitly joined to the first.
+            Holes and self-intersecting contours are not supported.
+        stage : HealSparseMap
+            Boolean or bit-packed boolean map to update. Its sparse order
+            must match `order`. Existing True pixels are preserved.
+        order : int, default=14
+            HEALPix sparse order.
+        n_threads : int, default=4
+            Number of MOCPy polygon pixelization threads.
+        chunk_size : int, default=1000
+            Number of contours per MOCPy batch. Each MOC is flattened and
+            written separately to avoid a global array of pixel indices.
+
+        Notes
+        -----
+        Uses MOCPy's native spherical polygon coverage (including boundary
+        pixels). Overlaps are combined by union. RA is wrapped to [0, 360).
+        An empty list leaves the stage unchanged. Input arrays are not modified.
+        """
+        if not isinstance(data, list):
+            raise TypeError("data must be a list of (N, 2) NumPy arrays")
+        for name, value in (("n_threads", n_threads), ("chunk_size", chunk_size)):
+            if (isinstance(value, (bool, np.bool_)) or
+                    not isinstance(value, (int, np.integer)) or value < 1):
+                raise ValueError(f"{name} must be a positive integer")
+        if (isinstance(order, (bool, np.bool_)) or
+                not isinstance(order, (int, np.integer)) or not 0 <= order <= 29):
+            raise ValueError("order must be an integer between 0 and 29")
+        if stage.dtype != np.dtype(np.bool_):
+            raise ValueError("stage must be a boolean HealSparseMap")
+        if stage.nside_sparse != 1 << int(order):
+            raise ValueError("order must match the stage sparse order")
+
+        # Validate all input before changing the stage, including callers of
+        # this low-level method that supply an existing map.
+        contours = []
+        for i, contour in enumerate(data):
+            if not isinstance(contour, np.ndarray):
+                raise TypeError(f"Contour {i} must be a NumPy array")
+            if contour.ndim != 2 or contour.shape[1] != 2:
+                raise ValueError(f"Contour {i} must have shape (N, 2)")
+            if contour.dtype.kind not in "iuf":
+                raise ValueError(f"Contour {i} must contain real numeric coordinates")
+            vertices = contour.astype(np.float64, copy=True)
+            if not np.isfinite(vertices).all():
+                raise ValueError(f"Contour {i} contains non-finite coordinates")
+            if np.any(np.abs(vertices[:, 1]) > 90):
+                raise ValueError(f"Contour {i} has declination outside [-90, 90]")
+            vertices[:, 0] %= 360.0
+            # All longitudes at a pole represent the same vertex.
+            vertices[np.abs(vertices[:, 1]) == 90, 0] = 0.0
+            if len(vertices):
+                keep = np.r_[True, np.any(vertices[1:] != vertices[:-1], axis=1)]
+                vertices = vertices[keep]
+                if len(vertices) > 1 and np.array_equal(vertices[0], vertices[-1]):
+                    vertices = vertices[:-1]
+            if len(np.unique(vertices, axis=0)) < 3:
+                raise ValueError(f"Contour {i} must have at least three distinct vertices")
+            contours.append(vertices)
+
+        print(f'--- Pixelating {len(contours)} contours at order {order}')
+        for start in range(0, len(contours), chunk_size):
+            skycoords = [SkyCoord(v[:, 0], v[:, 1], unit='deg', frame='icrs')
+                         for v in contours[start:start + chunk_size]]
+            mocs = MOC.from_polygons(skycoords, max_depth=int(order), n_threads=int(n_threads))
+            for moc in mocs:
+                pixels = moc.flatten().astype(np.int64, copy=False)
+                if pixels.size:
+                    stage.update_values_pix(pixels, True)
+                del pixels
+            del mocs, skycoords
 
 
     def build_star_mask_online(self, starq, order_sparse: int = 15, order_cov: Optional[int] = None,
@@ -4103,6 +4197,71 @@ class SkyMaskPipe:
         return self._finalize_stage(mask, default_name='polymask', output_stage=output_stage, extra_meta=extra_meta)
 
     
+
+    def build_contour_mask(self, data: list[NDArray], order_sparse: int = 14,
+                           order_cov: Optional[int] = None, bit_packed: bool = False,
+                           n_threads: int = 4, chunk_size: int = 1000,
+                           output_stage: Optional[str] = None):
+        """Build a boolean mask from arbitrary closed sky contours.
+
+        Parameters
+        ----------
+        data : list of numpy.ndarray
+            One array of shape (N, 2) per contour, with ordered RA and Dec
+            vertices in ICRS degrees. Contours may have different lengths and
+            may be convex or concave. Each contour is filled independently;
+            overlaps are combined by union. Holes and self-intersections are
+            not supported. A repeated closing vertex is optional.
+        order_sparse : int, default=14
+            HEALPix sparse order for pixelization.
+        order_cov : int, optional
+            Coverage order. Defaults to `self.order_cov`.
+        bit_packed : bool, default=False
+            Create a bit-packed boolean map directly when True.
+        n_threads : int, default=4
+            Number of MOCPy polygon pixelization threads.
+        chunk_size : int, default=1000
+            Number of contours pixelized per batch.
+        output_stage : str, optional
+            Stage name ending in 'mask'. Defaults to 'contourmask'.
+
+        Returns
+        -------
+        HealSparseMap
+            Boolean map with True pixels covering the contour interiors and
+            boundaries according to MOCPy. Also stored as a pipeline stage.
+            An empty list produces an empty stage.
+
+        Examples
+        --------
+        >>> contours = [np.array([[53., -28.], [53.1, -28.], [53.05, -27.9]])]
+        >>> mask = mkp.build_contour_mask(contours, output_stage='reflectionmask')
+        """
+        ord_cov = self.order_cov if order_cov is None else order_cov
+        for name, value in (("order_sparse", order_sparse), ("order_cov", ord_cov)):
+            if (isinstance(value, (bool, np.bool_)) or
+                    not isinstance(value, (int, np.integer)) or not 0 <= value <= 29):
+                raise ValueError(f"{name} must be an integer between 0 and 29")
+        if ord_cov > order_sparse:
+            raise ValueError("order_cov must not exceed order_sparse")
+        if bit_packed and order_sparse - ord_cov < 2:
+            raise ValueError("bit-packed maps require order_sparse - order_cov >= 2")
+
+        print('BUILDING CONTOUR MASK >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>')
+        mask = self._empty_like_geometry(nside_cov=1 << int(ord_cov),
+                                         nside_sparse=1 << int(order_sparse),
+                                         bit_packed=bit_packed)
+        self.pixelate_contours(data, mask, order=int(order_sparse),
+                               n_threads=n_threads, chunk_size=chunk_size)
+        area_deg2 = mask.get_valid_area(degrees=True)
+        print('--- Contour mask area                         :', area_deg2)
+        extra_meta = {'data': '<mem>', 'n_contours': len(data),
+                      'bit_packed': bool(bit_packed), 'n_threads': int(n_threads),
+                      'chunk_size': int(chunk_size), 'pixels': int(mask.n_valid),
+                      'area_deg2': float(area_deg2)}
+        return self._finalize_stage(mask, default_name='contourmask',
+                                    output_stage=output_stage, extra_meta=extra_meta)
+
 
     def build_zone_mask(self, data: Union[pd.DataFrame, str, Path] = None,
                         order_sparse: int = 15, order_cov: Optional[int] = None,
